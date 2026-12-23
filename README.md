@@ -11,7 +11,7 @@
 - `plugin_nodes_workspaces`：ID、用户、名称、服务器／世界标识、维度、创建和更新时间。同一用户的工作区名称唯一。
 - `plugin_nodes_nodes`：稳定 ID、工作区外键、别名、X/Y/Z、方块 ID、用途列表、容器模式、绑定物品、创建和更新时间。
 - 同工作区内别名、坐标分别唯一。不同工作区允许登记同一物理位置。
-- 有节点的工作区不可直接更换世界或维度。删除工作区会级联删除节点登记，网页会明确确认。
+- 在工作区卡片中点「管理」可以查找、登记和修改节点，点「编辑」可以修改工作区。已有节点时仅可修改名称。编辑窗口底部的「删除工作区」需要输入当前工作区全名，确认后会同时删除其中的节点登记。
 - 用途是可扩展的小写标识，如 `brew:ingredient`、`brew:fermenter`。物品和方块 ID 未写命名空间时补 `minecraft:`。
 - 专用容器必须绑定物品；混合容器和非容器不可绑定物品。绑定表示用途约定，不是实时库存或对玩家操作的限制。
 - 所有数据按工作区所有者隔离。管理员不通过普通接口读取或修改别人的节点。
@@ -24,7 +24,7 @@
 - `POST /api/plugins/nodes/workspaces`：创建，正文 `{ name, worldKey, dimension }`。
 - `GET /api/plugins/nodes/workspaces/:id`：工作区详情。
 - `PUT /api/plugins/nodes/workspaces/:id`：完整更新名称、世界和维度。
-- `DELETE /api/plugins/nodes/workspaces/:id`：删除及级联清除节点，返回 204。
+- `DELETE /api/plugins/nodes/workspaces/:id` 的 JSON 正文须包含 `{ "confirmName": "当前工作区名称" }`。服务端逐字匹配，名称不符返回 409。删除成功时级联清除节点并返回 204。
 - `POST /api/plugins/nodes/workspaces/:id/nodes`：创建节点。
 - `GET /api/plugins/nodes/nodes/:id`：节点详情。
 - `PUT /api/plugins/nodes/nodes/:id`：完整更新节点；不改变工作区或 ID。

@@ -5,6 +5,7 @@ import { createNodeQueryService, createNodeService, migrateNodes } from './servi
 import { uuidSchema, workspaceInputSchema, nodeInputSchema, nodeQuerySchema } from './model.js';
 
 const params = z.object({ id: uuidSchema });
+const deletion = z.object({ confirmName: z.string().min(1).max(80) }).strict();
 
 export function registerNodes({ app, db, provideService }: PluginApi) {
   provideService(createNodeQueryService(db));
@@ -27,7 +28,12 @@ export function registerNodes({ app, db, provideService }: PluginApi) {
     ),
   );
   app.delete('/api/plugins/nodes/workspaces/:id', async (req, reply) => {
-    await createNodeService(db, req.user!.id).deleteWorkspace(params.parse(req.params).id);
+    const body = deletion.safeParse(req.body);
+    if (!body.success) return reply.code(400).send({ message: '请输入工作区名称以确认删除' });
+    await createNodeService(db, req.user!.id).deleteWorkspace(
+      params.parse(req.params).id,
+      body.data.confirmName,
+    );
     return reply.code(204).send();
   });
   app.get('/api/plugins/nodes/nodes', async (req) =>

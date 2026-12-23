@@ -1,5 +1,5 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { MapPin, Plus, Search } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { MapPin, Plus, Search, X, Pencil, Settings2, Trash2 } from 'lucide-react';
 import type { WebContext } from '../web';
 import type { Node, NodeInput, Workspace, WorkspaceInput } from './model';
 import './nodes.css';
@@ -49,8 +49,7 @@ function WorkspaceForm({
     save({ name, worldKey, dimension });
   }
   return (
-    <form className="panel nodes-form" onSubmit={submit}>
-      <h2>{workspace ? '编辑工作区' : '新建工作区'}</h2>
+    <form className="nodes-form" onSubmit={submit}>
       <fieldset disabled={busy}>
         <div className="nodes-fields">
           <label>
@@ -134,7 +133,7 @@ function NodeForm({
     });
   }
   return (
-    <form className="panel nodes-form" onSubmit={submit}>
+    <form className="nodes-form" onSubmit={submit}>
       <h2>{node ? '编辑节点' : '登记节点'}</h2>
       <fieldset disabled={busy}>
         <div className="nodes-fields">
@@ -216,37 +215,114 @@ function NodeForm({
   );
 }
 
-type Editor = { kind: 'workspace'; value?: Workspace } | { kind: 'node'; value?: Node };
-type Deletion = { kind: 'workspace' | 'node'; id: string; name: string; count?: number };
+function Modal({
+  title,
+  busy,
+  close,
+  children,
+}: {
+  title: string;
+  busy: boolean;
+  close: () => void;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+  return (
+    <dialog
+      ref={ref}
+      className="nodes-modal"
+      aria-labelledby="nodes-title"
+      onCancel={(e) => {
+        e.preventDefault();
+        if (!busy) close();
+      }}
+    >
+      <div className="nodes-modal-head">
+        <h2 id="nodes-title">{title}</h2>
+        <button
+          type="button"
+          className="button secondary"
+          aria-label="关闭窗口"
+          onClick={close}
+          disabled={busy}
+        >
+          <X size={18} />
+        </button>
+      </div>
+      <div className="nodes-modal-body">{children}</div>
+    </dialog>
+  );
+}
+
+function DeleteWorkspace({
+  workspace,
+  busy,
+  remove,
+}: {
+  workspace: Workspace;
+  busy: boolean;
+  remove: (name: string) => void;
+}) {
+  const [confirmation, setConfirmation] = useState<string>();
+  return (
+    <div className="nodes-danger">
+      {confirmation === undefined ? (
+        <button className="button secondary" disabled={busy} onClick={() => setConfirmation('')}>
+          <Trash2 size={16} /> 删除工作区
+        </button>
+      ) : (
+        <>
+          <p>删除后将一并移除 {workspace.nodeCount} 个节点的登记记录，游戏中的方块不受影响。</p>
+          <label>
+            请输入工作区名称「<strong>{workspace.name}</strong>」确认删除
+            <input
+              autoFocus
+              autoComplete="off"
+              spellCheck={false}
+              value={confirmation}
+              disabled={busy}
+              onChange={(e) => setConfirmation(e.target.value)}
+            />
+          </label>
+          <div className="nodes-actions">
+            <button
+              className="button danger"
+              disabled={busy || confirmation !== workspace.name}
+              onClick={() => {
+                if (confirmation === workspace.name) remove(confirmation);
+              }}
+            >
+              确认删除
+            </button>
+            <button
+              className="button secondary"
+              disabled={busy}
+              onClick={() => setConfirmation(undefined)}
+            >
+              取消删除
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+type View = { kind: 'edit'; workspace?: Workspace } | { kind: 'manage'; workspace: Workspace };
 
 export function NodesPage({ system }: WebContext) {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
-  const [workspaceId, setWorkspaceId] = useState('');
-  const [items, setItems] = useState<Node[]>([]);
-  const [total, setTotal] = useState(0);
-  const [search, setSearch] = useState('');
-  const [role, setRole] = useState('');
-  const [criteria, setCriteria] = useState({ search: '', role: '' });
-  const [offset, setOffset] = useState(0);
+  const [view, setView] = useState<View>();
   const [generation, setGeneration] = useState(0);
-  const [editor, setEditor] = useState<Editor>();
-  const [deletion, setDeletion] = useState<Deletion>();
   const [loading, setLoading] = useState(true);
-  const [nodesLoading, setNodesLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const selected = workspaces.find((w) => w.id === workspaceId);
-  const limit = 50;
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setCriteria({ search: search.trim(), role: role.trim() });
-      setOffset(0);
-    }, 250);
-    return () => clearTimeout(timer);
-  }, [search, role]);
-
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
@@ -254,7 +330,6 @@ export function NodesPage({ system }: WebContext) {
       .then(({ items }) => {
         if (controller.signal.aborted) return;
         setWorkspaces(items);
-        setWorkspaceId((id) => (items.some((w) => w.id === id) ? id : (items[0]?.id ?? '')));
       })
       .catch((e) => {
         if (!controller.signal.aborted) setError(e.message);
@@ -265,12 +340,155 @@ export function NodesPage({ system }: WebContext) {
     return () => controller.abort();
   }, [generation]);
 
-  useEffect(() => {
-    if (!workspaceId) {
-      setItems([]);
-      setTotal(0);
-      return;
+  function open(next?: View) {
+    setView(next);
+    setError('');
+    setNotice('');
+  }
+  async function mutate(action: () => Promise<unknown>, message: string) {
+    setBusy(true);
+    setError('');
+    try {
+      await action();
+      setView(undefined);
+      setNotice(message);
+      setGeneration((n) => n + 1);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
     }
+  }
+  const workspace = view?.workspace;
+  const alert = error && (
+    <p className="nodes-error" role="alert">
+      {error}
+    </p>
+  );
+  return (
+    <div className="nodes-page" translate="no">
+      <div className="page-heading">
+        <h1>节点管理</h1>
+        <button className="button" onClick={() => open({ kind: 'edit' })}>
+          <Plus size={16} /> 新建工作区
+        </button>
+      </div>
+      {!view && alert}
+      {notice && (
+        <p role="status" className="nodes-notice">
+          {notice}
+        </p>
+      )}
+      <section className="nodes-workspaces" aria-label="工作区列表">
+        {!workspaces.length && (
+          <p>{loading ? '正在读取工作区…' : '尚无工作区，请先新建一个工作区。'}</p>
+        )}
+        {workspaces.map((w) => (
+          <article className="panel nodes-workspace" key={w.id}>
+            <div className="nodes-record-title">
+              <h2>
+                <MapPin size={18} />
+                {w.name}
+              </h2>
+              <small>{w.nodeCount} 个节点</small>
+            </div>
+            <span>
+              {w.worldKey} · {dimensions[w.dimension]}
+            </span>
+            <div className="nodes-actions">
+              <button className="button" onClick={() => open({ kind: 'manage', workspace: w })}>
+                <Settings2 size={16} /> 管理
+              </button>
+              <button
+                className="button secondary"
+                onClick={() => open({ kind: 'edit', workspace: w })}
+              >
+                <Pencil size={16} /> 编辑
+              </button>
+            </div>
+          </article>
+        ))}
+      </section>
+      {view?.kind === 'edit' && (
+        <Modal title={workspace ? '编辑工作区' : '新建工作区'} busy={busy} close={() => open()}>
+          {alert}
+          <WorkspaceForm
+            workspace={workspace}
+            server={system?.server ?? ''}
+            busy={busy}
+            cancel={() => open()}
+            save={(value) =>
+              void mutate(
+                () =>
+                  request(
+                    workspace ? '/workspaces/' + workspace.id : '/workspaces',
+                    workspace ? 'PUT' : 'POST',
+                    value,
+                  ),
+                '工作区已保存',
+              )
+            }
+          />
+          {workspace && (
+            <DeleteWorkspace
+              workspace={workspace}
+              busy={busy}
+              remove={(confirmName) =>
+                void mutate(
+                  () => request('/workspaces/' + workspace.id, 'DELETE', { confirmName }),
+                  '工作区已删除',
+                )
+              }
+            />
+          )}
+        </Modal>
+      )}
+      {view?.kind === 'manage' && (
+        <ManageNodes
+          workspace={view.workspace}
+          close={() => open()}
+          changed={() => setGeneration((n) => n + 1)}
+        />
+      )}
+    </div>
+  );
+}
+
+function ManageNodes({
+  workspace,
+  close,
+  changed,
+}: {
+  workspace: Workspace;
+  close: () => void;
+  changed: () => void;
+}) {
+  const workspaceId = workspace.id;
+  const [editor, setEditor] = useState<{ value?: Node }>();
+  const [deletion, setDeletion] = useState<Node>();
+  const [items, setItems] = useState<Node[]>([]);
+  const [total, setTotal] = useState(0);
+  const [search, setSearch] = useState('');
+  const [role, setRole] = useState('');
+  const [criteria, setCriteria] = useState({ search: '', role: '' });
+  const [offset, setOffset] = useState(0);
+  const [generation, setGeneration] = useState(0);
+  const [nodesLoading, setNodesLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const limit = 50;
+
+  useEffect(() => {
+    if (search.trim() === criteria.search && role.trim() === criteria.role) return;
+    const timer = setTimeout(() => {
+      setCriteria({ search: search.trim(), role: role.trim() });
+      setOffset(0);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [search, role, criteria]);
+
+  useEffect(() => {
     const controller = new AbortController();
     setNodesLoading(true);
     const query = new URLSearchParams({
@@ -318,318 +536,191 @@ export function NodesPage({ system }: WebContext) {
       setDeletion(undefined);
       setNotice(message);
       setGeneration((n) => n + 1);
+      changed();
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setBusy(false);
     }
   }
-  function choose(id: string) {
-    setWorkspaceId(id);
-    setOffset(0);
+
+  function back() {
     setEditor(undefined);
     setDeletion(undefined);
-    setError('');
     setNotice('');
+    setError('');
   }
-
   return (
-    <div className="nodes-page">
-      <div className="page-heading">
-        <div>
-          <h1>节点管理</h1>
-          <p>登记工作区中的容器与设施，按名称和用途查找。</p>
-        </div>
-        <button
-          className="button"
-          disabled={busy}
-          onClick={() => {
-            setEditor({ kind: 'workspace' });
-            setDeletion(undefined);
-          }}
-        >
-          <Plus size={16} />
-          新建工作区
-        </button>
-      </div>
+    <Modal title={'管理 · ' + workspace.name} busy={busy} close={close}>
       {error && (
         <p className="nodes-error" role="alert">
           {error}
         </p>
       )}
       {notice && (
-        <p role="status" className="nodes-notice">
+        <p className="nodes-notice" role="status">
           {notice}
         </p>
       )}
-      {deletion && (
-        <section className="panel nodes-confirm" aria-label="删除确认">
-          <h2>
-            删除{deletion.kind === 'workspace' ? '工作区' : '节点'}「{deletion.name}」？
-          </h2>
-          <p>
-            {deletion.kind === 'workspace'
-              ? `将同时删除其中 ${deletion.count ?? 0} 个节点的登记记录。`
-              : '将删除此节点的登记记录。'}
-            游戏中的方块不会被操作。
-          </p>
+      {deletion ? (
+        <section aria-label="删除节点确认">
+          <h3>删除节点「{deletion.alias}」？</h3>
+          <p>将删除此节点的登记记录，游戏中的方块不受影响。</p>
           <div className="nodes-actions">
             <button
               className="button danger"
               disabled={busy}
               onClick={() =>
-                void mutate(
-                  () =>
-                    request(
-                      `/${deletion.kind === 'workspace' ? 'workspaces' : 'nodes'}/${deletion.id}`,
-                      'DELETE',
-                    ),
-                  '登记记录已删除',
-                )
+                void mutate(() => request('/nodes/' + deletion.id, 'DELETE'), '节点已删除')
               }
             >
               确认删除
             </button>
-            <button
-              className="button secondary"
-              disabled={busy}
-              onClick={() => setDeletion(undefined)}
-            >
+            <button className="button secondary" disabled={busy} onClick={back}>
               取消
             </button>
           </div>
         </section>
-      )}
-      {editor?.kind === 'workspace' && (
-        <WorkspaceForm
-          key={editor.value?.id ?? 'new-workspace'}
-          workspace={editor.value}
-          server={system?.server ?? ''}
+      ) : editor ? (
+        <NodeForm
+          key={editor.value?.id ?? `${workspaceId}-new-node`}
+          node={editor.value}
           busy={busy}
-          cancel={() => setEditor(undefined)}
+          cancel={back}
           save={(value) =>
-            void mutate(async () => {
-              const saved = await request<Workspace>(
-                editor.value ? `/workspaces/${editor.value.id}` : '/workspaces',
-                editor.value ? 'PUT' : 'POST',
-                value,
-              );
-              setWorkspaceId(saved.id);
-              setOffset(0);
-            }, '工作区已保存')
+            void mutate(
+              () =>
+                request(
+                  editor.value ? `/nodes/${editor.value.id}` : `/workspaces/${workspaceId}/nodes`,
+                  editor.value ? 'PUT' : 'POST',
+                  value,
+                ),
+              '节点已保存',
+            )
           }
         />
-      )}
-      <div className="nodes-layout">
-        <aside className="panel nodes-workspaces" aria-label="工作区列表">
-          <h2>
-            工作区 <small>{workspaces.length}</small>
-          </h2>
-          {loading && !workspaces.length ? (
-            <p>正在读取工作区…</p>
-          ) : !workspaces.length ? (
-            <p>尚无工作区，先登记服务器、维度和名称。</p>
-          ) : (
-            workspaces.map((w) => (
-              <button
-                key={w.id}
-                className={`nodes-workspace ${w.id === workspaceId ? 'selected' : ''}`}
-                disabled={busy}
-                aria-pressed={w.id === workspaceId}
-                onClick={() => choose(w.id)}
-              >
-                <strong>{w.name}</strong>
-                <span>
-                  {w.worldKey} · {dimensions[w.dimension]}
-                </span>
-                <small>{w.nodeCount} 个节点</small>
-              </button>
-            ))
-          )}
-        </aside>
-        <div className="nodes-content">
-          {selected && (
-            <>
-              <section className="panel nodes-workspace-heading">
-                <div>
-                  <h2>{selected.name}</h2>
-                  <p>
-                    {selected.worldKey} · {dimensions[selected.dimension]}
-                  </p>
-                </div>
-                <div className="nodes-actions">
-                  <button
-                    className="button secondary"
-                    disabled={busy}
-                    onClick={() => {
-                      setEditor({ kind: 'workspace', value: selected });
-                      setDeletion(undefined);
-                    }}
-                  >
-                    编辑工作区
-                  </button>
-                  <button
-                    className="button secondary"
-                    disabled={busy}
-                    onClick={() => {
-                      setDeletion({
-                        kind: 'workspace',
-                        id: selected.id,
-                        name: selected.name,
-                        count: selected.nodeCount,
-                      });
-                      setEditor(undefined);
-                    }}
-                  >
-                    删除工作区
-                  </button>
-                </div>
-              </section>
-              {editor?.kind === 'node' && (
-                <NodeForm
-                  key={editor.value?.id ?? `${workspaceId}-new-node`}
-                  node={editor.value}
-                  busy={busy}
-                  cancel={() => setEditor(undefined)}
-                  save={(value) =>
-                    void mutate(
-                      () =>
-                        request(
-                          editor.value
-                            ? `/nodes/${editor.value.id}`
-                            : `/workspaces/${workspaceId}/nodes`,
-                          editor.value ? 'PUT' : 'POST',
-                          value,
-                        ),
-                      '节点已保存',
-                    )
-                  }
-                />
-              )}
-              <section className="panel">
-                <div className="nodes-toolbar">
-                  <label>
-                    <span>
-                      <Search size={14} /> 搜索别名
-                    </span>
-                    <input
-                      type="search"
-                      value={search}
-                      maxLength={160}
-                      onChange={(e) => setSearch(e.target.value)}
-                      placeholder="玻璃瓶箱"
-                    />
-                  </label>
-                  <label>
-                    筛选用途
-                    <input
-                      value={role}
-                      maxLength={64}
-                      onChange={(e) => setRole(e.target.value)}
-                      placeholder="例如 brew:ingredient"
-                    />
-                  </label>
-                  <button
-                    className="button"
-                    disabled={busy}
-                    onClick={() => {
-                      setEditor({ kind: 'node' });
-                      setDeletion(undefined);
-                    }}
-                  >
-                    <Plus size={16} />
-                    登记节点
-                  </button>
-                </div>
-                <div className="nodes-results" aria-busy={nodesLoading}>
-                  {nodesLoading ? (
-                    <p>正在查询节点…</p>
-                  ) : !items.length ? (
-                    <p>
-                      {selected.nodeCount
-                        ? '没有匹配的节点。'
-                        : '尚未登记节点，可以从一个容器或设施开始。'}
-                    </p>
-                  ) : (
-                    items.map((node) => (
-                      <article className="nodes-record" key={node.id}>
-                        <div className="nodes-record-title">
-                          <h3>
-                            <MapPin size={16} />
-                            {node.alias}
-                          </h3>
-                          <div className="nodes-actions">
-                            <button
-                              className="button secondary"
-                              disabled={busy}
-                              onClick={() => {
-                                setEditor({ kind: 'node', value: node });
-                                setDeletion(undefined);
-                              }}
-                            >
-                              编辑
-                            </button>
-                            <button
-                              className="button secondary"
-                              disabled={busy}
-                              onClick={() => {
-                                setDeletion({ kind: 'node', id: node.id, name: node.alias });
-                                setEditor(undefined);
-                              }}
-                            >
-                              删除
-                            </button>
-                          </div>
-                        </div>
-                        <p className="nodes-position">
-                          {node.x} / {node.y} / {node.z}
-                          <span>{node.blockName ?? '未指定方块类型'}</span>
-                        </p>
-                        {!!node.roles.length && (
-                          <div className="nodes-roles">
-                            {node.roles.map((value) => (
-                              <span key={value}>{value}</span>
-                            ))}
-                          </div>
-                        )}
-                        <small>
-                          {node.containerMode === 'dedicated'
-                            ? `专用容器 · ${node.boundItem}`
-                            : node.containerMode === 'mixed'
-                              ? '混合容器'
-                              : '未指定容器约定'}
-                        </small>
-                      </article>
-                    ))
-                  )}
-                </div>
-                <div className="nodes-pagination">
-                  <span>
-                    共 {total} 个节点
-                    {total > 0 && ` · ${offset + 1}–${Math.min(total, offset + limit)}`}
-                  </span>
-                  <div className="nodes-actions">
-                    <button
-                      className="button secondary"
-                      disabled={offset === 0 || nodesLoading || busy}
-                      onClick={() => setOffset(offset - limit)}
-                    >
-                      上一页
-                    </button>
-                    <button
-                      className="button secondary"
-                      disabled={offset + limit >= total || nodesLoading || busy}
-                      onClick={() => setOffset(offset + limit)}
-                    >
-                      下一页
-                    </button>
+      ) : (
+        <>
+          <div className="nodes-toolbar">
+            <label>
+              <span>
+                <Search size={14} /> 搜索别名
+              </span>
+              <input
+                type="search"
+                value={search}
+                maxLength={160}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="玻璃瓶箱"
+              />
+            </label>
+            <label>
+              筛选用途
+              <input
+                value={role}
+                maxLength={64}
+                onChange={(e) => setRole(e.target.value)}
+                placeholder="例如 brew:ingredient"
+              />
+            </label>
+            <button
+              className="button"
+              disabled={busy}
+              onClick={() => {
+                back();
+                setEditor({});
+              }}
+            >
+              <Plus size={16} />
+              登记节点
+            </button>
+          </div>
+          <div className="nodes-results" aria-busy={nodesLoading}>
+            {nodesLoading ? (
+              <p>正在查询节点…</p>
+            ) : !items.length ? (
+              <p>
+                {criteria.search || criteria.role
+                  ? '没有匹配的节点。'
+                  : '尚未登记节点，可以从一个容器或设施开始。'}
+              </p>
+            ) : (
+              items.map((node) => (
+                <article className="nodes-record" key={node.id}>
+                  <div className="nodes-record-title">
+                    <h3>
+                      <MapPin size={16} />
+                      {node.alias}
+                    </h3>
+                    <div className="nodes-actions">
+                      <button
+                        className="button secondary"
+                        disabled={busy}
+                        onClick={() => {
+                          back();
+                          setEditor({ value: node });
+                        }}
+                      >
+                        编辑
+                      </button>
+                      <button
+                        className="button secondary"
+                        disabled={busy}
+                        onClick={() => {
+                          back();
+                          setDeletion(node);
+                        }}
+                      >
+                        删除
+                      </button>
+                    </div>
                   </div>
-                </div>
-              </section>
-            </>
-          )}
-        </div>
-      </div>
-    </div>
+                  <p className="nodes-position">
+                    {node.x} / {node.y} / {node.z}
+                    <span>{node.blockName ?? '未指定方块类型'}</span>
+                  </p>
+                  {!!node.roles.length && (
+                    <div className="nodes-roles">
+                      {node.roles.map((value) => (
+                        <span key={value}>{value}</span>
+                      ))}
+                    </div>
+                  )}
+                  <small>
+                    {node.containerMode === 'dedicated'
+                      ? `专用容器 · ${node.boundItem}`
+                      : node.containerMode === 'mixed'
+                        ? '混合容器'
+                        : '未指定容器约定'}
+                  </small>
+                </article>
+              ))
+            )}
+          </div>
+          <div className="nodes-pagination">
+            <span>
+              共 {total} 个节点
+              {total > 0 && ` · ${offset + 1}–${Math.min(total, offset + limit)}`}
+            </span>
+            <div className="nodes-actions">
+              <button
+                className="button secondary"
+                disabled={offset === 0 || nodesLoading || busy}
+                onClick={() => setOffset(offset - limit)}
+              >
+                上一页
+              </button>
+              <button
+                className="button secondary"
+                disabled={offset + limit >= total || nodesLoading || busy}
+                onClick={() => setOffset(offset + limit)}
+              >
+                下一页
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+    </Modal>
   );
 }

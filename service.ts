@@ -190,13 +190,17 @@ export function createNodeService(db: Database, userId: string) {
         return getWorkspace(id);
       });
     },
-    async deleteWorkspace(id: string): Promise<void> {
+    async deleteWorkspace(id: string, confirmName: string): Promise<void> {
       await ensureAccess();
+      // Match the name in the delete itself so a concurrent rename invalidates confirmation.
       const result = await db.query(
-        'DELETE FROM plugin_nodes_workspaces WHERE id=$1 AND owner_id=$2',
-        [uuidSchema.parse(id), owner],
+        'DELETE FROM plugin_nodes_workspaces WHERE id=$1 AND owner_id=$2 AND name=$3',
+        [uuidSchema.parse(id), owner, confirmName],
       );
-      if (!result.rowCount) throw nodesError('工作区不存在', 404);
+      if (!result.rowCount) {
+        await getWorkspace(id);
+        throw nodesError('工作区名称不匹配，请重新核对', 409);
+      }
     },
     async queryNodes(query: NodeQuery = {}): Promise<{ items: Node[]; total: number }> {
       await ensureAccess();

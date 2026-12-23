@@ -232,6 +232,7 @@ test(
                 method: 'DELETE',
                 url: `${root}/workspaces/${workspace.id}`,
                 cookies: otherCookies,
+                payload: { confirmName: workspace.name },
               })
             ).statusCode,
             404,
@@ -342,7 +343,7 @@ test(
             ),
             { code: '23514' },
           );
-          await service.deleteWorkspace(otherWorkspace.id);
+          await service.deleteWorkspace(otherWorkspace.id, otherWorkspace.name);
         },
       );
       await t.test(
@@ -394,6 +395,19 @@ test(
           assert.equal((await service.getNode(node.id)).id, node.id);
         },
       );
+      await t.test('workspace deletion requires the exact current name', async () => {
+        for (const confirmName of [undefined, '', '南区酒庄 ', '错误名称']) {
+          const res = await app!.inject({
+            method: 'DELETE',
+            url: `${root}/workspaces/${workspace.id}`,
+            cookies: ownerCookies,
+            ...(confirmName !== undefined && { payload: { confirmName } }),
+          });
+          assert.equal(res.statusCode, confirmName ? 409 : 400, res.body);
+          assert.equal((await service.getWorkspace(workspace.id)).name, '南区酒庄');
+          assert.equal((await service.getNode(node.id)).workspaceId, workspace.id);
+        }
+      });
       await t.test(
         'deleting a node or workspace removes the intended records and cascades children',
         async () => {
@@ -414,6 +428,7 @@ test(
                 method: 'DELETE',
                 url: `${root}/workspaces/${workspace.id}`,
                 cookies: ownerCookies,
+                payload: { confirmName: '南区酒庄' },
               })
             ).statusCode,
             204,
