@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import type { Database } from '../../apps/api/src/db.js';
 import {
   workspaceInputSchema,
@@ -32,6 +32,8 @@ export async function migrateNodes(db: Database) {
         updated_at timestamptz NOT NULL DEFAULT now(),
         UNIQUE(owner_id, name)
       );
+      ALTER TABLE plugin_nodes_workspaces ADD COLUMN IF NOT EXISTS warp_point_id text;
+      ALTER TABLE plugin_nodes_workspaces ADD COLUMN IF NOT EXISTS workspace_kind text NOT NULL DEFAULT 'normal';
       CREATE TABLE IF NOT EXISTS plugin_nodes_nodes (
         id uuid PRIMARY KEY,
         workspace_id uuid NOT NULL REFERENCES plugin_nodes_workspaces(id) ON DELETE CASCADE,
@@ -51,6 +53,8 @@ export async function migrateNodes(db: Database) {
           ELSE bound_item IS NULL END)
       );
       CREATE INDEX IF NOT EXISTS plugin_nodes_roles ON plugin_nodes_nodes USING gin(roles);
+      ALTER TABLE plugin_nodes_nodes ADD COLUMN IF NOT EXISTS binding_key text;
+      CREATE UNIQUE INDEX IF NOT EXISTS plugin_nodes_effective_alias ON plugin_nodes_nodes(workspace_id,COALESCE(binding_key,alias));
       CREATE INDEX IF NOT EXISTS plugin_nodes_bound_item ON plugin_nodes_nodes(bound_item);
     `);
     await client.query('COMMIT');
@@ -63,10 +67,10 @@ export async function migrateNodes(db: Database) {
 }
 
 const workspaceFields = `w.id, w.owner_id AS "ownerId", w.name, w.world_key AS "worldKey",
-  w.dimension, w.created_at AS "createdAt", w.updated_at AS "updatedAt",
+  w.dimension, w.workspace_kind AS kind, w.warp_point_id AS "warpPointId", w.created_at AS "createdAt", w.updated_at AS "updatedAt",
   (SELECT count(*)::int FROM plugin_nodes_nodes n WHERE n.workspace_id=w.id) AS "nodeCount"`;
 const nodeFields = `n.id, n.workspace_id AS "workspaceId", n.alias, n.x, n.y, n.z,
-  n.block_name AS "blockName", n.roles, n.container_mode AS "containerMode", n.bound_item AS "boundItem",
+  n.block_name AS "blockName", n.binding_key AS "bindingKey", n.roles, n.container_mode AS "containerMode", n.bound_item AS "boundItem",
   n.created_at AS "createdAt", n.updated_at AS "updatedAt", w.name AS "workspaceName",
   w.world_key AS "worldKey", w.dimension`;
 
@@ -142,14 +146,27 @@ export function createNodeService(db: Database, userId: string) {
         )
       ).rows.map(dates);
     },
-    async createWorkspace(input: WorkspaceInput): Promise<Workspace> {
+    async setKind(id: string, kind: 'normal' | 'brew') {
+      return mutation(async () => {
+        const result = await db.query(
+          'UPDATE plugin_nodes_workspaces SET workspace_kind=$3,updated_at=now() WHERE id=$1 AND owner_id=$2',
+          [uuidSchema.parse(id), owner, kind],
+        );
+        if (!result.rowCount) throw nodesError('工作区不存在', 404);
+        return getWorkspace(id);
+      });
+    },
+    async createWorkspace(
+      input: WorkspaceInput,
+      kind: 'normal' | 'brew' = 'normal',
+    ): Promise<Workspace> {
       const value = workspaceInputSchema.parse(input),
         id = randomUUID();
       return mutation(async () => {
         await db.query(
-          `INSERT INTO plugin_nodes_workspaces(id, owner_id, name, world_key, dimension)
-          VALUES($1,$2,$3,$4,$5)`,
-          [id, owner, value.name, value.worldKey, value.dimension],
+          `INSERT INTO plugin_nodes_workspaces(id, owner_id, name, world_key, dimension, warp_point_id,workspace_kind)
+          VALUES($1,$2,$3,$4,$5,$6,$7)`,
+          [id, owner, value.name, value.worldKey, value.dimension, value.warpPointId ?? null, kind],
         );
         return getWorkspace(id);
       });
@@ -176,9 +193,18 @@ export function createNodeService(db: Database, userId: string) {
             if (count.rowCount) throw nodesError('工作区已有节点，不能直接更换世界或维度', 409);
           }
           await client.query(
-            `UPDATE plugin_nodes_workspaces SET name=$3,world_key=$4,dimension=$5,updated_at=now()
+            `UPDATE plugin_nodes_workspaces SET name=$3,world_key=$4,dimension=$5,
+              warp_point_id=CASE WHEN $6::boolean THEN $7 ELSE warp_point_id END, updated_at=now()
             WHERE id=$1 AND owner_id=$2`,
-            [id, owner, value.name, value.worldKey, value.dimension],
+            [
+              id,
+              owner,
+              value.name,
+              value.worldKey,
+              value.dimension,
+              value.warpPointId !== undefined,
+              value.warpPointId ?? null,
+            ],
           );
           await client.query('COMMIT');
         } catch (error) {
@@ -187,6 +213,16 @@ export function createNodeService(db: Database, userId: string) {
         } finally {
           client.release();
         }
+        return getWorkspace(id);
+      });
+    },
+    async setArrival(id: string, point: string | null) {
+      return mutation(async () => {
+        const result = await db.query(
+          'UPDATE plugin_nodes_workspaces SET warp_point_id=$3, updated_at=now() WHERE id=$1 AND owner_id=$2',
+          [uuidSchema.parse(id), owner, point],
+        );
+        if (!result.rowCount) throw nodesError('工作区不存在', 404);
         return getWorkspace(id);
       });
     },
@@ -243,7 +279,11 @@ export function createNodeService(db: Database, userId: string) {
       );
       return result.rows[0];
     },
-    async createNode(workspaceId: string, input: NodeInput): Promise<Node> {
+    async createNode(
+      workspaceId: string,
+      input: NodeInput,
+      registration?: { workspace: Workspace; bindingKey?: string; numbered: boolean },
+    ): Promise<Node> {
       uuidSchema.parse(workspaceId);
       const value = nodeInputSchema.parse(input),
         id = randomUUID();
@@ -252,13 +292,47 @@ export function createNodeService(db: Database, userId: string) {
         try {
           await client.query('BEGIN');
           const workspace = await client.query(
-            'SELECT id FROM plugin_nodes_workspaces WHERE id=$1 AND owner_id=$2 FOR UPDATE',
+            'SELECT id,dimension,world_key,workspace_kind FROM plugin_nodes_workspaces WHERE id=$1 AND owner_id=$2 FOR UPDATE',
             [workspaceId, owner],
           );
           if (!workspace.rowCount) throw nodesError('工作区不存在', 404);
+          const w = workspace.rows[0];
+          const key = registration?.bindingKey;
+          if (registration) {
+            const expected = registration.workspace;
+            if (
+              w.dimension !== expected.dimension ||
+              w.world_key !== expected.worldKey ||
+              w.workspace_kind !== expected.kind
+            )
+              throw nodesError('工作区已变化，请重新登记', 409);
+            const used = new Set(
+              (
+                await client.query('SELECT alias FROM plugin_nodes_nodes WHERE workspace_id=$1', [
+                  workspaceId,
+                ])
+              ).rows.map((r) => r.alias),
+            );
+            if (key) {
+              if (used.has(key)) throw nodesError('该原料已绑定，请在酒庄设置中检查', 409);
+            } else {
+              const prefix = value.alias.slice(0, 64);
+              let i = 1;
+              do {
+                value.alias =
+                  prefix +
+                  '#' +
+                  (registration.numbered
+                    ? i++
+                    : randomInt(36 ** 4)
+                        .toString(36)
+                        .padStart(4, '0'));
+              } while (used.has(value.alias));
+            }
+          }
           await client.query(
-            `INSERT INTO plugin_nodes_nodes(id,workspace_id,alias,x,y,z,block_name,roles,container_mode,bound_item)
-            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+            `INSERT INTO plugin_nodes_nodes(id,workspace_id,alias,x,y,z,block_name,roles,container_mode,bound_item,binding_key)
+            VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
             [
               id,
               workspaceId,
@@ -270,6 +344,7 @@ export function createNodeService(db: Database, userId: string) {
               value.roles,
               value.containerMode,
               value.boundItem,
+              key ?? null,
             ],
           );
           await client.query('COMMIT');
@@ -288,7 +363,8 @@ export function createNodeService(db: Database, userId: string) {
       return mutation(async () => {
         const result = await db.query(
           `UPDATE plugin_nodes_nodes n SET alias=$3,x=$4,y=$5,z=$6,
-          block_name=$7,roles=$8,container_mode=$9,bound_item=$10,updated_at=now()
+          block_name=$7,roles=$8,container_mode=$9,bound_item=$10,
+          binding_key=CASE WHEN $9='dedicated' AND n.bound_item=$10 AND 'brew:ingredient'=ANY($8::text[]) THEN n.binding_key END,updated_at=now()
           FROM plugin_nodes_workspaces w WHERE n.id=$1 AND n.workspace_id=w.id AND w.owner_id=$2`,
           [
             id,

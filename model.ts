@@ -15,6 +15,7 @@ export const workspaceInputSchema = z
     name,
     worldKey: z.string().trim().min(1).max(160),
     dimension: z.enum(['overworld', 'the_nether', 'the_end']),
+    warpPointId: z.string().min(1).max(80).nullable().optional(),
   })
   .strict();
 
@@ -71,13 +72,16 @@ export type WorkspaceInput = z.input<typeof workspaceInputSchema>;
 export type NodeInput = z.input<typeof nodeInputSchema>;
 export type NodeQuery = z.input<typeof nodeQuerySchema>;
 export type Workspace = WorkspaceInput & {
+  kind?: 'normal' | 'brew';
   id: string;
   ownerId: string;
   nodeCount: number;
   createdAt: string;
   updatedAt: string;
 };
+export type WarpOption = { id: string; label: string; group: string };
 export type Node = z.output<typeof nodeInputSchema> & {
+  bindingKey?: string | null;
   id: string;
   workspaceId: string;
   workspaceName: string;

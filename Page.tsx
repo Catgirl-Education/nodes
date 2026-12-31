@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { MapPin, Plus, Search, X, Pencil, Settings2, Trash2 } from 'lucide-react';
 import type { WebContext } from '../web';
-import type { Node, NodeInput, Workspace, WorkspaceInput } from './model';
+import type { Node, NodeInput, Workspace, WorkspaceInput, WarpOption } from './model';
 import './nodes.css';
 
 const root = '/api/plugins/nodes';
@@ -28,25 +28,34 @@ async function request<T>(
 
 function WorkspaceForm({
   workspace,
+  points,
   server,
   busy,
   save,
   cancel,
 }: {
   workspace?: Workspace;
+  points?: WarpOption[];
   server: string;
   busy: boolean;
   save: (value: WorkspaceInput) => void;
   cancel: () => void;
 }) {
   const [name, setName] = useState(workspace?.name ?? '');
+  const previousPoint = workspace?.warpPointId ?? '';
+  const [arrival, setArrival] = useState(previousPoint);
   const [worldKey, setWorldKey] = useState(workspace?.worldKey ?? server);
   const [dimension, setDimension] = useState<WorkspaceInput['dimension']>(
     workspace?.dimension ?? 'overworld',
   );
   function submit(event: FormEvent) {
     event.preventDefault();
-    save({ name, worldKey, dimension });
+    save({
+      name,
+      worldKey,
+      dimension,
+      ...(arrival !== previousPoint && { warpPointId: arrival || null }),
+    });
   }
   return (
     <form className="nodes-form" onSubmit={submit}>
@@ -81,9 +90,28 @@ function WorkspaceForm({
               ))}
             </select>
           </label>
+          {(points || previousPoint) && (
+            <label>
+              到达途径
+              <select value={arrival} onChange={(e) => setArrival(e.target.value)}>
+                <option value="">未设置</option>
+                {arrival && !points?.some((p) => p.id === arrival) && (
+                  <option value={arrival} disabled>
+                    原传送点暂不可用
+                  </option>
+                )}
+                {points?.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                    {p.group && ' · ' + p.group}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
         </div>
         <p className="nodes-hint">
-          同一工作区内的节点共用世界和维度。已有节点时，仅可修改工作区名称。
+          同一工作区内的节点共用世界和维度。已有节点时，世界和维度不可修改。
         </p>
         <div className="nodes-actions">
           <button className="button" type="submit">
@@ -317,6 +345,7 @@ type View = { kind: 'edit'; workspace?: Workspace } | { kind: 'manage'; workspac
 
 export function NodesPage({ system }: WebContext) {
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [points, setPoints] = useState<WarpOption[]>();
   const [view, setView] = useState<View>();
   const [generation, setGeneration] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -326,6 +355,13 @@ export function NodesPage({ system }: WebContext) {
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
+    request<{ items?: WarpOption[] }>('/arrivals', 'GET', undefined, controller.signal)
+      .then((data) => {
+        if (!controller.signal.aborted) setPoints(data.items);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setPoints(undefined);
+      });
     request<{ items: Workspace[] }>('/workspaces', 'GET', undefined, controller.signal)
       .then(({ items }) => {
         if (controller.signal.aborted) return;
@@ -414,6 +450,7 @@ export function NodesPage({ system }: WebContext) {
           {alert}
           <WorkspaceForm
             workspace={workspace}
+            points={points}
             server={system?.server ?? ''}
             busy={busy}
             cancel={() => open()}

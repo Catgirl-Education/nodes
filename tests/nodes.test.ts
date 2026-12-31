@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdir, rmdir } from 'node:fs/promises';
+import { join } from 'node:path';
 import { database, migrate } from '../../../apps/api/src/db.js';
 import { buildApp } from '../../../apps/api/src/app.js';
 import { hashPassword } from '../../../apps/api/src/password.js';
@@ -41,10 +43,14 @@ test(
     url.searchParams.set('options', `-c search_path=${schema}`);
     const db = database(url.toString());
     let app: Awaited<ReturnType<typeof buildApp>> | undefined;
-    const consumerRoute = '/api/plugins/nodes-test-consumer/query';
+    // The dynamic host only loads static fallbacks with an installation directory.
+    const fixtureId = 'nodes-test-' + randomUUID();
+    const fixture = join(process.cwd(), 'plugins', fixtureId);
+    await mkdir(fixture);
+    const consumerRoute = '/api/plugins/' + fixtureId + '/query';
     const consumer: ApiPluginModule = {
       manifest: {
-        id: 'nodes-test-consumer',
+        id: fixtureId,
         name: 'Nodes service test consumer',
         version: '1.0.0',
         description: 'Exercises the published query service',
@@ -148,6 +154,40 @@ test(
           workspace = created.json();
           assert.equal(workspace.ownerId, owner);
           assert.equal(workspace.nodeCount, 0);
+          assert.equal(workspace.warpPointId, null);
+          const point = 'home:' + randomUUID();
+          const saved = await service.setArrival(workspace.id, point);
+          assert.equal(saved.warpPointId, point);
+          assert.equal(saved.dimension, workspace.dimension);
+          assert.equal(saved.worldKey, workspace.worldKey);
+          await assert.rejects(stranger.setArrival(workspace.id, null), /不存在/);
+          assert.equal((await service.listWorkspaces())[0].warpPointId, point);
+          const fields = {
+            name: workspace.name,
+            worldKey: workspace.worldKey,
+            dimension: workspace.dimension,
+          };
+          assert.equal((await service.updateWorkspace(workspace.id, fields)).warpPointId, point);
+          const invalidEdit = await app!.inject({
+            method: 'PUT',
+            url: root + '/workspaces/' + workspace.id,
+            cookies: ownerCookies,
+            payload: { ...fields, name: '不应保存', warpPointId: 'home:' + randomUUID() },
+          });
+          assert.equal(invalidEdit.statusCode, 409);
+          assert.equal((await service.getWorkspace(workspace.id)).name, workspace.name);
+          assert.equal(
+            (await service.updateWorkspace(workspace.id, { ...fields, warpPointId: null }))
+              .warpPointId,
+            null,
+          );
+          const forged = await app!.inject({
+            method: 'PUT',
+            url: root + '/workspaces/' + workspace.id + '/arrival',
+            cookies: ownerCookies,
+            payload: { warpPointId: point },
+          });
+          assert.equal(forged.statusCode, 409);
         },
       );
       await t.test(
@@ -442,6 +482,7 @@ test(
       );
     } finally {
       apiPlugins.splice(apiPlugins.indexOf(consumer), 1);
+      await rmdir(fixture);
       await app?.close();
       await db.end();
       await adminDb.query(`DROP SCHEMA ${schema} CASCADE`);
